@@ -21,10 +21,14 @@ page.
 - Validates the reply endpoint, NTP version and mode, stratum, request
   timestamp, and accepted date range before changing the clock.
 - Reads the clock back after the update and rejects failed verification.
+- Then sets the console's network clock to the same verified time and reads
+  it back (see [The network clock](#the-network-clock)).
 - Preserves the console's existing timezone setting.
-- Displays one notification per execution:
+- Displays one notification per execution, whose second line says what
+  happened to the network clock:
 
-  > PS5 time & date sync by Deckerr97
+  > PS5 time & date sync by Deckerr97<br>
+  > network clock: set to the system clock
 
 - Exits automatically after synchronization.
 - Does not install an application or modify files on the console.
@@ -96,6 +100,49 @@ If the notification appears more than once after a single intended launch,
 the payload manager or ELF loader has most likely launched the ELF multiple
 times.
 
+The network clock line is one of:
+
+| Line | Meaning |
+|---|---|
+| `network clock: set to the system clock` | Set, and read back within 2 seconds of the system clock. |
+| `network clock: already in step` | It already agreed with the system clock; left alone. |
+| `network clock: not attempted` | The system clock was not set, so neither was this. |
+| `network clock: clock library not available` | `libSceRtc.sprx` could not be loaded. |
+| `network clock: not supported on this firmware` | The library lacks one of the functions needed. |
+| `network clock: system clock could not be read` | `sceRtcGetCurrentTick` failed. |
+| `network clock: the console refused the change` | `sceRtcSetCurrentNetworkTick` failed. |
+| `network clock: set, but it did not read back` | Set, but reading it back failed or gave a time more than 2 seconds from the system clock. |
+
+The payload exits with status 2 when the system clock was set but the network
+clock was not.
+
+## The network clock
+
+The console keeps a second clock beside the system clock: the network clock
+(`sceRtcGetCurrentNetworkTick` in `libSceRtc`). A console signed in to
+PlayStation Network gets it from there. One that never signs in has no value
+in it (the call returns `0x80b50001`), however correct its system clock.
+
+PlayReady takes its "now" from that clock: `libScePlayReady4.sprx` asks
+`sceRtcGetCurrentNetworkTick`, not the system clock. On the console tested,
+with the network clock empty, every PlayReady test licence that carried dates
+(a start or an expiry) gave an unusable key, even one valid from yesterday to
+tomorrow, while licences without dates worked. So an app whose licences carry
+dates fails to play although the date and time on screen are right; an app
+whose licences carry none, or whose video is not protected, is not affected,
+which is why many apps play normally without this.
+
+So once the system clock has been set from NTP and verified, the payload gives
+the same value to the network clock: read with `sceRtcGetCurrentTick`, handed
+to `sceRtcSetCurrentNetworkTick`, and read back with
+`sceRtcGetCurrentNetworkTick`. `libSceRtc.sprx` is loaded by name at run time.
+
+Seen on firmware 12.70, on a console that has never signed in to PlayStation
+Network: before, the network clock read failed with `0x80b50001`; after, it
+returned the same tick as the system clock, and a live-TV app's PlayReady
+licence, which carries dates and had given an unusable key, gave a usable one
+and the video played.
+
 ## How it works
 
 ```text
@@ -114,6 +161,9 @@ Request and validate NTP time
       |
       v
 Update and verify the PS5 system clock
+      |
+      v
+Set and verify the network clock to the same time
       |
       v
 Write details to the payload output
@@ -140,4 +190,4 @@ endorsed by Sony Interactive Entertainment.
 
 ---
 
-Created by **Deckerr97**.
+Created by **Deckerr97**. Network clock support by **kqueue-kid**.

@@ -8,6 +8,7 @@
  */
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -59,6 +60,9 @@ constexpr unsigned int kRetryDelaySeconds = 1;
 constexpr int64_t kMaxClockVerificationDeltaMicroseconds = 2 * 1000000LL;
 constexpr const char* kNotificationText =
     "PS5 time & date sync by Deckerr97";
+// What became of the console's second clock (see synchronize_network_clock);
+// shown under the line above.
+const char* g_network_clock_status = "network clock: not attempted";
 
 // NTP timestamps count from 1900-01-01; Unix timestamps count from
 // 1970-01-01.
@@ -97,7 +101,8 @@ void log_message(const char* format, ...) {
 
 void notify_user() {
   NotifyRequest request = {};
-  snprintf(request.message, sizeof(request.message), "%s", kNotificationText);
+  snprintf(request.message, sizeof(request.message), "%s\n%s",
+           kNotificationText, g_network_clock_status);
   int result = sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
   log_message("[notification] rc=%d: %s\n", result, request.message);
 }
@@ -432,6 +437,99 @@ bool set_system_time(const struct timeval& value) {
   return true;
 }
 
+// The console keeps a second clock beside the system clock: the "network"
+// clock (sceRtcGetCurrentNetworkTick in libSceRtc). A console that is signed
+// in to PlayStation Network gets it from there; one that never is has no
+// value in it at all (the call answers 0x80b50001), however correct its
+// system clock. Parts of the system read only this clock. The PlayReady DRM
+// is one: without a network clock every licence that carries dates is
+// treated as unusable, so video apps fail although the date and time shown
+// on screen are right.
+//
+// There is one time to sync, so once the system clock has been set and
+// verified, the same value is given to the network clock: read with
+// sceRtcGetCurrentTick, handed to sceRtcSetCurrentNetworkTick, and read back.
+// Only that value is ever written, never one of our own making. A network
+// clock that already agrees with the system clock is left alone.
+//
+// libSceRtc is loaded by name at run time; the payload SDK has no link
+// library for it. A tick is microseconds since 0001-01-01, in a struct of
+// one 64-bit number (the PS4 SDK's SceRtcTick).
+struct RtcTick {
+  uint64_t tick;
+};
+
+bool network_clock_delta_ok(uint64_t system_tick, uint64_t network_tick) {
+  uint64_t difference = system_tick > network_tick ? system_tick - network_tick
+                                                    : network_tick - system_tick;
+  return difference <=
+         static_cast<uint64_t>(kMaxClockVerificationDeltaMicroseconds);
+}
+
+bool synchronize_network_clock() {
+  void* library = dlopen("libSceRtc.sprx", RTLD_LAZY);
+  if (library == nullptr) {
+    log_message("libSceRtc.sprx could not be loaded\n");
+    g_network_clock_status = "network clock: clock library not available";
+    return false;
+  }
+
+  using TickFunction = int (*)(RtcTick*);
+  auto get_system =
+      reinterpret_cast<TickFunction>(dlsym(library, "sceRtcGetCurrentTick"));
+  auto get_network = reinterpret_cast<TickFunction>(
+      dlsym(library, "sceRtcGetCurrentNetworkTick"));
+  auto set_network = reinterpret_cast<TickFunction>(
+      dlsym(library, "sceRtcSetCurrentNetworkTick"));
+  if (get_system == nullptr || get_network == nullptr ||
+      set_network == nullptr) {
+    log_message("libSceRtc lacks a function this needs\n");
+    g_network_clock_status = "network clock: not supported on this firmware";
+    return false;
+  }
+
+  RtcTick system_tick = {};
+  int result = get_system(&system_tick);
+  if (result != 0) {
+    log_message("sceRtcGetCurrentTick failed: rc=0x%08x\n", result);
+    g_network_clock_status = "network clock: system clock could not be read";
+    return false;
+  }
+
+  RtcTick network_tick = {};
+  result = get_network(&network_tick);
+  log_message("network clock before: rc=0x%08x tick=%llu (system tick=%llu)\n",
+              result, static_cast<unsigned long long>(network_tick.tick),
+              static_cast<unsigned long long>(system_tick.tick));
+  if (result == 0 &&
+      network_clock_delta_ok(system_tick.tick, network_tick.tick)) {
+    g_network_clock_status = "network clock: already in step";
+    return true;
+  }
+
+  result = set_network(&system_tick);
+  if (result != 0) {
+    log_message("sceRtcSetCurrentNetworkTick failed: rc=0x%08x\n", result);
+    g_network_clock_status = "network clock: the console refused the change";
+    return false;
+  }
+
+  RtcTick verified = {};
+  RtcTick system_now = {};
+  result = get_network(&verified);
+  int system_result = get_system(&system_now);
+  log_message("network clock after: rc=0x%08x tick=%llu\n", result,
+              static_cast<unsigned long long>(verified.tick));
+  if (result != 0 || system_result != 0 ||
+      !network_clock_delta_ok(system_now.tick, verified.tick)) {
+    g_network_clock_status = "network clock: set, but it did not read back";
+    return false;
+  }
+
+  g_network_clock_status = "network clock: set to the system clock";
+  return true;
+}
+
 int synchronize_system_time() {
   NetworkSession network;
   if (!network.initialize()) {
@@ -477,8 +575,13 @@ int synchronize_system_time() {
     return 1;
   }
 
+  // The system clock is right; now the console's other clock. A failure
+  // here does not undo the system clock, and is said in the notification.
+  bool network_clock = synchronize_network_clock();
+  log_message("%s\n", g_network_clock_status);
+
   log_message("date/time synchronization completed\n");
-  return 0;
+  return network_clock ? 0 : 2;
 }
 
 }  // namespace
