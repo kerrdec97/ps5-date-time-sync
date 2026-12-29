@@ -53,8 +53,17 @@ will still fail.
 
 ## Compatibility
 
-The release ELF was built with a PS5 Payload SDK package containing firmware
-definitions through PS5 firmware 13.60.
+The payload is built with a PS5 Payload SDK containing firmware definitions
+from 1.00 through 14.42, including 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and
+14.42.
+
+| Release | Newest firmware definition |
+| ------- | -------------------------- |
+| v1.1.0  | 14.42                      |
+| v1.0.0  | 13.60                      |
+
+On a firmware that is newer than the definitions in the ELF, the SDK startup
+code exits before the payload runs, so no notification appears.
 
 This does not guarantee operation on every firmware. Runtime compatibility
 depends on the exploit, ELF loader, firmware-specific restrictions, and
@@ -62,8 +71,32 @@ whether the active environment permits system-clock modification.
 
 ## Building
 
-Install the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk), set
-`PS5_PAYLOAD_SDK` to its installation directory, and run:
+The firmware definitions are compiled into the ELF from the
+[PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk), so the SDK version
+decides which firmwares are supported.
+
+> **Note:** The prebuilt `ps5-payload-sdk.zip` from SDK release v0.50 stops at
+> firmware 14.22. Support for 14.23, 14.40 and 14.42 was added afterwards, so
+> build the SDK from source until a newer SDK release is available.
+
+On Debian or Ubuntu, including Ubuntu under WSL on Windows, build and install
+the SDK:
+
+```sh
+sudo apt-get update
+sudo apt-get install bash clang-18 lld-18 cmake make wget git
+git clone https://github.com/ps5-payload-dev/sdk
+cd sdk
+git checkout ca939c8d983adfce23df9d58d803695452424e3b
+sudo make DESTDIR=/opt/ps5-payload-sdk install
+export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+sudo -E ./libcxx.sh
+```
+
+The `git checkout` line selects the SDK revision used for v1.1.0. Skip it to use
+the newest SDK.
+
+Then, in this repository, with `PS5_PAYLOAD_SDK` still set, run:
 
 ```sh
 make
