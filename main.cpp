@@ -5,10 +5,14 @@
  * retains the clock across a full power-off.  It obtains UTC from SNTP,
  * corrects for half of the measured round-trip time, sets the system clock,
  * and exits after reporting the result through the notification center.
+ *
+ * The built-in server list can be replaced by listing servers in
+ * /data/ps5-date-time-sync/ntp.conf (see load_configured_servers).
  */
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdarg.h>
@@ -59,6 +63,14 @@ constexpr unsigned int kRetryDelaySeconds = 1;
 constexpr int64_t kMaxClockVerificationDeltaMicroseconds = 2 * 1000000LL;
 constexpr const char* kNotificationText =
     "PS5 time & date sync by Deckerr97";
+constexpr const char* kVersion = "1.1.0";
+
+// Optional list of servers that replaces the built-in list.
+constexpr const char* kServerConfigPath = "/data/ps5-date-time-sync/ntp.conf";
+constexpr size_t kMaxConfigBytes = 4096;
+constexpr size_t kMaxConfiguredServers = 16;
+constexpr size_t kMaxHostnameLength = 253;
+constexpr size_t kMaxConfigTokens = 4;
 
 // NTP timestamps count from 1900-01-01; Unix timestamps count from
 // 1970-01-01.
@@ -66,7 +78,7 @@ constexpr uint32_t kNtpToUnixEpoch = 2208988800U;
 constexpr int64_t kMinimumUnixTime = 946684800LL;       // 2000-01-01
 constexpr int64_t kMaximumUnixTime = 4102444800LL;      // 2100-01-01
 
-const char* const kNtpServers[] = {
+const char* const kDefaultNtpServers[] = {
     // Cloudflare publishes these anycast addresses for clients that cannot
     // resolve time.cloudflare.com. Keep them first so clock recovery does
     // not depend on working DNS.
@@ -76,6 +88,9 @@ const char* const kNtpServers[] = {
     "pool.ntp.org",
     "time.google.com",
 };
+
+char g_configured_server_names[kMaxConfiguredServers][kMaxHostnameLength + 1];
+const char* g_configured_servers[kMaxConfiguredServers];
 
 void log_message(const char* format, ...) {
   char line[768] = {};
@@ -432,7 +447,230 @@ bool set_system_time(const struct timeval& value) {
   return true;
 }
 
+bool is_config_space(char value) {
+  return value == ' ' || value == '\t' || value == '\r' || value == '\f' ||
+         value == '\v';
+}
+
+bool equals_ignoring_case(const char* left, const char* right) {
+  for (;; ++left, ++right) {
+    char a = *left;
+    char b = *right;
+    if (a >= 'A' && a <= 'Z') {
+      a = static_cast<char>(a - 'A' + 'a');
+    }
+    if (b >= 'A' && b <= 'Z') {
+      b = static_cast<char>(b - 'A' + 'a');
+    }
+    if (a != b) {
+      return false;
+    }
+    if (a == '\0') {
+      return true;
+    }
+  }
+}
+
+// Accepts DNS names and IPv4 addresses. IPv6 is not used by this payload.
+bool is_valid_server_name(const char* name) {
+  size_t length = strlen(name);
+  if (length == 0 || length > kMaxHostnameLength || name[0] == '-' ||
+      name[0] == '.') {
+    return false;
+  }
+  for (size_t index = 0; index < length; ++index) {
+    char value = name[index];
+    bool allowed = (value >= 'a' && value <= 'z') ||
+                   (value >= 'A' && value <= 'Z') ||
+                   (value >= '0' && value <= '9') || value == '.' ||
+                   value == '-' || value == '_';
+    if (!allowed) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// One line of ntp.conf. Understood forms, in ntpd/chrony syntax:
+//   server <name> [options]
+//   pool <name> [options]
+//   <name>                  a bare name, which must contain a dot
+// Text after '#', ';', '!' or '%' is a comment. Other directives (driftfile,
+// restrict, makestep, ...) are ignored, so an existing ntpd or chrony
+// configuration can be copied as it is.
+void parse_server_config_line(char* line, unsigned int line_number,
+                              size_t* count) {
+  for (char* cursor = line; *cursor != '\0'; ++cursor) {
+    if (*cursor == '#' || *cursor == ';' || *cursor == '!' || *cursor == '%') {
+      *cursor = '\0';
+      break;
+    }
+  }
+
+  char* tokens[kMaxConfigTokens] = {};
+  size_t token_count = 0;
+  char* cursor = line;
+  while (*cursor != '\0' && token_count < kMaxConfigTokens) {
+    while (is_config_space(*cursor)) {
+      ++cursor;
+    }
+    if (*cursor == '\0') {
+      break;
+    }
+    tokens[token_count++] = cursor;
+    while (*cursor != '\0' && !is_config_space(*cursor)) {
+      ++cursor;
+    }
+    if (*cursor != '\0') {
+      *cursor++ = '\0';
+    }
+  }
+  if (token_count == 0) {
+    return;
+  }
+
+  const char* name = nullptr;
+  if (equals_ignoring_case(tokens[0], "server") ||
+      equals_ignoring_case(tokens[0], "pool")) {
+    // ntpd allows "server -4 <name>"; skip such options before the name.
+    for (size_t index = 1; index < token_count; ++index) {
+      if (tokens[index][0] != '-') {
+        name = tokens[index];
+        break;
+      }
+    }
+    if (!name) {
+      log_message("ntp.conf line %u: no server name, ignored\n", line_number);
+      return;
+    }
+  } else if (token_count == 1 && strchr(tokens[0], '.')) {
+    name = tokens[0];
+  } else {
+    return;
+  }
+
+  if (strchr(name, ':')) {
+    if (strchr(name, ':') == strrchr(name, ':')) {
+      log_message("ntp.conf line %u: a port cannot be given (port 123 is "
+                  "always used), ignored: %.64s\n",
+                  line_number, name);
+    } else {
+      log_message("ntp.conf line %u: IPv6 is not supported, ignored: %.64s\n",
+                  line_number, name);
+    }
+    return;
+  }
+  // ntpd's 127.127.t.u addresses name local reference clocks, not servers.
+  if (strncmp(name, "127.127.", 8) == 0) {
+    log_message("ntp.conf line %u: ntpd reference clock, ignored: %.64s\n",
+                line_number, name);
+    return;
+  }
+  if (!is_valid_server_name(name)) {
+    log_message("ntp.conf line %u: not a valid server name, ignored: %.64s\n",
+                line_number, name);
+    return;
+  }
+  if (*count >= kMaxConfiguredServers) {
+    log_message("ntp.conf line %u: more than %u servers, ignored: %s\n",
+                line_number, static_cast<unsigned int>(kMaxConfiguredServers),
+                name);
+    return;
+  }
+
+  char* storage = g_configured_server_names[*count];
+  size_t length = strlen(name);
+  memcpy(storage, name, length);
+  storage[length] = '\0';
+  g_configured_servers[*count] = storage;
+  ++*count;
+}
+
+// Reads kServerConfigPath and returns how many servers it lists. Zero means
+// "use the built-in list": the file is missing, unreadable, too large, or
+// names no usable server.
+size_t load_configured_servers() {
+  int fd = open(kServerConfigPath, O_RDONLY);
+  if (fd < 0) {
+    if (errno == ENOENT) {
+      log_message("no %s, using the built-in servers\n", kServerConfigPath);
+    } else {
+      log_message("%s could not be opened: errno=%d, using the built-in "
+                  "servers\n",
+                  kServerConfigPath, errno);
+    }
+    return 0;
+  }
+
+  // One byte more than the limit is read so that a larger file is noticed.
+  static char text[kMaxConfigBytes + 2];
+  size_t length = 0;
+  while (length < kMaxConfigBytes + 1) {
+    ssize_t received = read(fd, text + length, kMaxConfigBytes + 1 - length);
+    if (received < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      int read_errno = errno;
+      close(fd);
+      log_message("%s could not be read: errno=%d, using the built-in "
+                  "servers\n",
+                  kServerConfigPath, read_errno);
+      return 0;
+    }
+    if (received == 0) {
+      break;
+    }
+    length += static_cast<size_t>(received);
+  }
+  close(fd);
+
+  if (length > kMaxConfigBytes) {
+    log_message("%s is larger than %u bytes, using the built-in servers\n",
+                kServerConfigPath, static_cast<unsigned int>(kMaxConfigBytes));
+    return 0;
+  }
+  text[length] = '\0';
+
+  size_t count = 0;
+  unsigned int line_number = 0;
+  char* line = text;
+  char* end = text + length;
+  // Skip a UTF-8 byte order mark, which some Windows editors write.
+  if (length >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+      static_cast<unsigned char>(text[1]) == 0xBB &&
+      static_cast<unsigned char>(text[2]) == 0xBF) {
+    line += 3;
+  }
+  while (line < end) {
+    char* newline = static_cast<char*>(
+        memchr(line, '\n', static_cast<size_t>(end - line)));
+    char* line_end = newline ? newline : end;
+    *line_end = '\0';
+    ++line_number;
+    parse_server_config_line(line, line_number, &count);
+    line = line_end + 1;
+  }
+
+  if (count == 0) {
+    log_message("%s lists no usable server, using the built-in servers\n",
+                kServerConfigPath);
+  }
+  return count;
+}
+
 int synchronize_system_time() {
+  const char* const* servers = kDefaultNtpServers;
+  size_t server_count =
+      sizeof(kDefaultNtpServers) / sizeof(kDefaultNtpServers[0]);
+  size_t configured_count = load_configured_servers();
+  if (configured_count > 0) {
+    servers = g_configured_servers;
+    server_count = configured_count;
+    log_message("using %u server(s) from %s\n",
+                static_cast<unsigned int>(configured_count), kServerConfigPath);
+  }
+
   NetworkSession network;
   if (!network.initialize()) {
     return 1;
@@ -440,7 +678,8 @@ int synchronize_system_time() {
 
   struct timeval network_time = {};
   bool received_time = false;
-  for (const char* server_name : kNtpServers) {
+  for (size_t server_index = 0; server_index < server_count; ++server_index) {
+    const char* server_name = servers[server_index];
     struct sockaddr_in server = {};
     if (!resolve_server(server_name, &server)) {
       continue;
@@ -484,6 +723,7 @@ int synchronize_system_time() {
 }  // namespace
 
 int main() {
+  log_message("PS5 Date/Time Sync %s\n", kVersion);
   int result = synchronize_system_time();
   notify_user();
   return result;

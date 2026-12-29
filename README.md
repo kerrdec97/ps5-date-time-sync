@@ -18,6 +18,9 @@ page.
 - Uses Cloudflare, `pool.ntp.org`, and Google Public NTP.
 - Tries Cloudflare's published numeric NTP addresses first, allowing clock
   recovery even when DNS is unavailable on the PS5.
+- Lets you replace the built-in servers with your own, such as your router or
+  a local NTP server, through an optional `ntp.conf` (see
+  [Custom NTP servers](#custom-ntp-servers)).
 - Validates the reply endpoint, NTP version and mode, stratum, request
   timestamp, and accepted date range before changing the clock.
 - Reads the clock back after the update and rejects failed verification.
@@ -32,7 +35,8 @@ page.
 
 ## Usage
 
-1. Connect the PS5 to the Internet.
+1. Connect the PS5 to the Internet (or, with
+   [custom servers](#custom-ntp-servers), to the network your NTP server is on).
 2. Inject or launch `ps5-date-time-sync.elf` with a compatible payload loader.
 3. Wait for the notification.
 4. The payload attempts to synchronize the clock and then exits automatically.
@@ -40,16 +44,54 @@ page.
 If the clock resets after a complete shutdown, launch the payload once after
 booting the console.
 
+## Custom NTP servers
+
+To use your own servers instead of the built-in list, create the folder and
+file below on the console, for example over FTP:
+
+```text
+/data/ps5-date-time-sync/ntp.conf
+```
+
+List one server per line. The file uses ntpd/chrony syntax, so an existing
+configuration can be copied as it is:
+
+```text
+# My router first, then a public pool as a backup
+server 192.168.1.1 iburst
+pool uk.pool.ntp.org iburst
+time.cloudflare.com
+```
+
+- A line can be `server <name>`, `pool <name>`, or just a name. A name on its
+  own must contain a dot (`ntp.lan`, `192.168.1.1`); for a one-word name such
+  as `router`, write `server router`.
+- Options after the name (`iburst`, `prefer`, ...) and other directives
+  (`driftfile`, `restrict`, `makestep`, ...) are ignored.
+- Text after `#`, `;`, `!` or `%` is a comment.
+- IPv4 addresses and host names are supported. IPv6 is not.
+- Port 123 is always used; a port cannot be given.
+- ntpd reference-clock addresses (`127.127.x.x`) are ignored.
+- Up to 16 servers, tried in the order listed. The file may be at most 4 KiB.
+- Save it as plain text (ASCII or UTF-8).
+
+When the file lists at least one usable server, those servers **replace** the
+built-in list. To keep a public server as a backup, list it after your own.
+If the file is missing, unreadable, larger than 4 KiB or lists no usable
+server, the built-in list is used. The payload output says which list was
+used and why a server line was rejected.
+
 ## Requirements
 
 - A compatible PS5 exploit and ELF payload loader.
-- An active Internet connection.
+- A network connection to the NTP servers: the Internet for the built-in
+  list, or your own server.
 - Outbound UDP port 123 access for NTP.
 - An execution environment that permits `settimeofday`.
 
-The numeric Cloudflare fallbacks remove the initial dependency on DNS. If the
-router, firewall, or Internet provider blocks UDP port 123, synchronization
-will still fail.
+With the built-in list, the numeric Cloudflare fallbacks remove the initial
+dependency on DNS. If the router, firewall, or Internet provider blocks UDP
+port 123, synchronization will still fail.
 
 ## Compatibility
 
@@ -79,8 +121,10 @@ decides which firmwares are supported.
 > firmware 14.22. Support for 14.23, 14.40 and 14.42 was added afterwards, so
 > build the SDK from source until a newer SDK release is available.
 
-On Debian or Ubuntu, including Ubuntu under WSL on Windows, build and install
-the SDK:
+Build and install the SDK as below. The `clang-18` and `lld-18` packages are
+in Ubuntu 24.04 and newer, including Ubuntu under WSL on Windows; on older
+Ubuntu or Debian releases, add them from [apt.llvm.org](https://apt.llvm.org/)
+first:
 
 ```sh
 sudo apt-get update
@@ -135,10 +179,14 @@ times.
 Launch payload
       |
       v
+Read /data/ps5-date-time-sync/ntp.conf, if present
+      |
+      v
 Initialize network
       |
       v
-Try numeric Cloudflare NTP addresses
+Try the servers from ntp.conf, or else the built-in list:
+numeric Cloudflare NTP addresses first
       |
       +-- fall back to hostname-based providers if needed
       |
